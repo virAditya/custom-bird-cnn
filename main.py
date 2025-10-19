@@ -18,12 +18,80 @@ from tqdm import tqdm
 import warnings
 warnings.filterwarnings('ignore')
 
+# NEW: Auto-download imports
+import urllib.request
+import tarfile
+import shutil
+
+# =============================================================================
+# AUTO-DOWNLOAD DATASET
+# =============================================================================
+
+def download_cub_dataset():
+    """Automatically download and extract CUB-200-2011 dataset"""
+
+    dataset_url = "https://data.caltech.edu/records/65de6-vp158/files/CUB_200_2011.tgz"
+    dataset_file = "CUB_200_2011.tgz"
+    dataset_dir = "CUB_200_2011"
+
+    # Check if dataset already exists
+    if os.path.exists(dataset_dir) and os.path.exists(os.path.join(dataset_dir, 'images')):
+        print("✓ Dataset already exists!")
+        return True
+
+    print("="*80)
+    print("DOWNLOADING CUB-200-2011 DATASET")
+    print("="*80)
+    print(f"This is a one-time download (~1.2 GB)")
+    print(f"It may take 5-15 minutes depending on your internet speed...")
+    print()
+
+    try:
+        # Download with progress bar
+        def download_progress(block_num, block_size, total_size):
+            downloaded = block_num * block_size
+            percent = min(downloaded / total_size * 100, 100)
+            bar_length = 50
+            filled = int(bar_length * downloaded / total_size)
+            bar = '█' * filled + '-' * (bar_length - filled)
+            print(f'\rDownloading: [{bar}] {percent:.1f}% ({downloaded/1e6:.1f}/{total_size/1e6:.1f} MB)', end='')
+
+        print(f"Downloading from: {dataset_url}")
+        urllib.request.urlretrieve(dataset_url, dataset_file, download_progress)
+        print("\n✓ Download complete!\n")
+
+        # Extract
+        print("Extracting dataset...")
+        with tarfile.open(dataset_file, 'r:gz') as tar:
+            tar.extractall('.')
+        print("✓ Extraction complete!\n")
+
+        # Cleanup
+        os.remove(dataset_file)
+        print("✓ Cleaned up temporary files\n")
+
+        # Verify
+        if os.path.exists(os.path.join(dataset_dir, 'images')):
+            print("="*80)
+            print("✓ DATASET READY!")
+            print("="*80)
+            return True
+        else:
+            print("✗ Error: Dataset extraction failed")
+            return False
+
+    except Exception as e:
+        print(f"\n✗ Error downloading dataset: {e}")
+        print("\nPlease download manually from:")
+        print("https://data.caltech.edu/records/65de6-vp158/files/CUB_200_2011.tgz")
+        return False
+
 # =============================================================================
 # CONFIGURATION
 # =============================================================================
 
 class Config:
-    """All hyperparameters in one place - EDIT THIS to customize training"""
+    """All hyperparameters - EDIT THIS to customize"""
 
     # Dataset paths
     DATASET_ROOT = './CUB_200_2011'
@@ -35,15 +103,15 @@ class Config:
     # Model hyperparameters
     NUM_CLASSES = 200
     INPUT_SIZE = 448
-    BATCH_SIZE = 16          # Reduce to 8 if GPU memory issues
+    BATCH_SIZE = 16          # Reduce to 8 or 4 if memory issues
     NUM_EPOCHS = 120         # Set to 5 for quick test
     LEARNING_RATE = 1e-3
     WEIGHT_DECAY = 1e-4
     DROPOUT_RATE_1 = 0.5
     DROPOUT_RATE_2 = 0.3
 
-    # Training parameters
-    NUM_WORKERS = 4
+    # Training
+    NUM_WORKERS = 0 if os.name == 'nt' else 4  # Windows: 0, Linux/Mac: 4
     DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
     SEED = 42
     EARLY_STOPPING_PATIENCE = 15
@@ -51,22 +119,20 @@ class Config:
     T_MULT = 2
     ETA_MIN = 1e-6
 
-    # Output directories
+    # Output
     CHECKPOINT_DIR = './checkpoints'
     RESULTS_DIR = './results'
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
     os.makedirs(RESULTS_DIR, exist_ok=True)
 
-# Set seeds
 torch.manual_seed(Config.SEED)
 np.random.seed(Config.SEED)
 
 # =============================================================================
-# ARCHITECTURE COMPONENTS
+# REST OF THE CODE (SAME AS BEFORE)
 # =============================================================================
 
 class EnhancedPooling(nn.Module):
-    """Multi-scale pooling (3x3, 5x5, 7x7)"""
     def __init__(self):
         super().__init__()
         self.pool_3x3 = nn.MaxPool2d(3, stride=2, padding=1)
@@ -80,7 +146,6 @@ class EnhancedPooling(nn.Module):
         return p3 + p5 + p7
 
 class ChannelAttention(nn.Module):
-    """Channel attention - WHAT features matter"""
     def __init__(self, channels, reduction=16):
         super().__init__()
         self.avg_pool = nn.AdaptiveAvgPool2d(1)
@@ -97,7 +162,6 @@ class ChannelAttention(nn.Module):
         return x * torch.sigmoid(self.fc(torch.cat([avg, max_p], dim=1)))
 
 class SpatialAttention(nn.Module):
-    """Spatial attention - WHERE to focus"""
     def __init__(self):
         super().__init__()
         self.conv1 = nn.Conv2d(2, 1, 3, padding=1, dilation=1)
@@ -112,7 +176,6 @@ class SpatialAttention(nn.Module):
         return x * attn, attn
 
 class HybridAttention(nn.Module):
-    """Channel + Spatial attention combined"""
     def __init__(self, channels, reduction=16):
         super().__init__()
         self.channel_attention = ChannelAttention(channels, reduction)
@@ -124,7 +187,6 @@ class HybridAttention(nn.Module):
         return x, attn
 
 class AttentionErasure(nn.Module):
-    """Force model to learn complementary features"""
     def __init__(self, threshold=0.6):
         super().__init__()
         self.threshold = threshold
@@ -138,7 +200,6 @@ class AttentionErasure(nn.Module):
         return x * mask
 
 class ConvBlock(nn.Module):
-    """Conv + BatchNorm + ReLU block"""
     def __init__(self, in_ch, out_ch, num_layers=2):
         super().__init__()
         layers = []
@@ -153,53 +214,35 @@ class ConvBlock(nn.Module):
     def forward(self, x):
         return self.block(x)
 
-# =============================================================================
-# MAIN CNN ARCHITECTURE
-# =============================================================================
-
 class CustomBirdCNN(nn.Module):
-    """
-    Custom CNN for CUB-200-2011 bird classification
-    Input: [B, 3, 448, 448] → Output: [B, 200]
-    Total params: ~30-40M
-    """
     def __init__(self, num_classes=200):
         super().__init__()
-
-        # Stage 1: Low-level (64 filters)
         self.stage1 = nn.Sequential(
             nn.Conv2d(3, 64, 7, stride=2, padding=3, bias=False),
             nn.BatchNorm2d(64),
             nn.ReLU(inplace=True),
             EnhancedPooling()
         )
-
-        # Stage 2: Texture (128 filters)
         self.stage2_conv = ConvBlock(64, 128, 2)
         self.stage2_attn = HybridAttention(128)
         self.stage2_pool = nn.MaxPool2d(2)
 
-        # Stage 3: Parts (256 filters)
         self.stage3_conv = ConvBlock(128, 256, 3)
         self.stage3_attn = HybridAttention(256)
         self.stage3_pool = nn.MaxPool2d(2)
 
-        # Stage 4: High-level (512 filters)
         self.stage4_conv = ConvBlock(256, 512, 3)
         self.stage4_attn = HybridAttention(512)
         self.stage4_pool = nn.MaxPool2d(2)
 
-        # Stage 5: Discriminative (512 filters)
         self.stage5 = ConvBlock(512, 512, 2)
         self.stage5_attn = HybridAttention(512)
         self.erasure = AttentionErasure(0.6)
 
-        # Multi-scale fusion (128+256+512+512=1408 → 1024)
         self.fusion = nn.Conv2d(1408, 1024, 1, bias=False)
         self.fusion_bn = nn.BatchNorm2d(1024)
         self.pool = nn.AdaptiveAvgPool2d(1)
 
-        # Classifier
         self.classifier = nn.Sequential(
             nn.Linear(1024, 512),
             nn.BatchNorm1d(512),
@@ -211,7 +254,6 @@ class CustomBirdCNN(nn.Module):
             nn.Dropout(Config.DROPOUT_RATE_2),
             nn.Linear(256, num_classes)
         )
-
         self._init_weights()
 
     def _init_weights(self):
@@ -227,7 +269,6 @@ class CustomBirdCNN(nn.Module):
 
     def forward(self, x):
         s1 = self.stage1(x)
-
         s2 = self.stage2_conv(s1)
         s2, a2 = self.stage2_attn(s2)
         s2_p = self.stage2_pool(s2)
@@ -244,7 +285,6 @@ class CustomBirdCNN(nn.Module):
         s5, a5 = self.stage5_attn(s5)
         s5_e = self.erasure(s5, a5)
 
-        # Multi-scale fusion
         s2_r = F.interpolate(s2, (14, 14), mode='bilinear', align_corners=False)
         s3_r = F.interpolate(s3, (14, 14), mode='bilinear', align_corners=False)
         s4_r = F.interpolate(s4, (14, 14), mode='bilinear', align_corners=False)
@@ -255,12 +295,7 @@ class CustomBirdCNN(nn.Module):
 
         return self.classifier(pooled), pooled, [a2, a3, a4, a5]
 
-# =============================================================================
-# DATASET
-# =============================================================================
-
 class CUBDataset(Dataset):
-    """CUB-200-2011 Dataset Loader"""
     def __init__(self, root, train=True, transform=None):
         self.root = root
         self.train = train
@@ -307,10 +342,6 @@ def get_transforms(train=True):
         transforms.ToTensor(),
         transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
     ])
-
-# =============================================================================
-# TRAINING UTILITIES
-# =============================================================================
 
 class LabelSmoothingCE(nn.Module):
     def __init__(self, smoothing=0.1):
@@ -416,7 +447,7 @@ def train_model(model, train_l, val_l, crit, opt, sched, device, epochs, tracker
                 'epoch': epoch+1, 'model_state_dict': model.state_dict(),
                 'val_acc': v_acc, 'val_top5_acc': v_t5
             }, best_path)
-            print(f"✓ Saved best model: {v_acc:.2f}%")
+            print(f"✓ Saved: {v_acc:.2f}%")
 
         early(v_acc)
         if early.stop:
@@ -446,140 +477,81 @@ def evaluate(model, loader, device):
     return {
         'accuracy': acc, 'top5_accuracy': t5, 'precision': p*100, 'recall': r*100, 'f1_score': f1*100,
         'per_class_metrics': {'precision': pp, 'recall': rr, 'f1_score': ff, 'support': ss},
-        'confusion_matrix': cm, 'predictions': preds, 'labels': labels, 'probabilities': probs
+        'confusion_matrix': cm
     }
 
-# =============================================================================
-# VISUALIZATION & REPORTING
-# =============================================================================
-
-def plot_curves(tracker, save_dir):
+def plot_all(tracker, metrics, save_dir):
+    # Training curves
     df = tracker.to_dataframe()
     fig, ax = plt.subplots(2, 2, figsize=(15, 12))
-
     ax[0,0].plot(df['train_loss'], label='Train', linewidth=2)
     ax[0,0].plot(df['val_loss'], label='Val', linewidth=2)
     ax[0,0].set_title('Loss'); ax[0,0].legend(); ax[0,0].grid(alpha=0.3)
-
     ax[0,1].plot(df['train_acc'], label='Train', linewidth=2)
     ax[0,1].plot(df['val_acc'], label='Val', linewidth=2)
     ax[0,1].set_title('Accuracy'); ax[0,1].legend(); ax[0,1].grid(alpha=0.3)
-
     ax[1,0].plot(df['val_top5_acc'], linewidth=2, color='green')
     ax[1,0].set_title('Top-5 Accuracy'); ax[1,0].grid(alpha=0.3)
-
     ax[1,1].plot(df['learning_rate'], linewidth=2, color='red')
     ax[1,1].set_title('Learning Rate'); ax[1,1].set_yscale('log'); ax[1,1].grid(alpha=0.3)
-
     plt.tight_layout()
     plt.savefig(f'{save_dir}/training_curves.png', dpi=300)
     plt.close()
 
-def plot_cm(cm, save_dir):
+    # Confusion matrix
+    cm = metrics['confusion_matrix']
     plt.figure(figsize=(20, 18))
     sns.heatmap(cm[:50, :50], annot=False, cmap='Blues')
     plt.title('Confusion Matrix (Top 50)')
     plt.tight_layout()
-    plt.savefig(f'{save_dir}/confusion_matrix_top50.png', dpi=300)
+    plt.savefig(f'{save_dir}/confusion_matrix.png', dpi=300)
     plt.close()
 
-def plot_per_class(metrics, save_dir):
-    f1 = metrics['per_class_metrics']['f1_score']
-    top, bot = np.argsort(f1)[-30:], np.argsort(f1)[:30]
+    print("✓ Plots saved")
 
-    fig, ax = plt.subplots(1, 2, figsize=(20, 8))
-    ax[0].barh(range(30), f1[top]*100, color='green', alpha=0.8)
-    ax[0].set_title('Top 30 Classes')
-    ax[1].barh(range(30), f1[bot]*100, color='red', alpha=0.8)
-    ax[1].set_title('Bottom 30 Classes')
-    plt.tight_layout()
-    plt.savefig(f'{save_dir}/per_class_f1_scores.png', dpi=300)
-    plt.close()
-
-def plot_dist(metrics, save_dir):
-    pc = metrics['per_class_metrics']
-    fig, ax = plt.subplots(1, 3, figsize=(18, 5))
-
-    ax[0].hist(pc['precision']*100, bins=30, color='blue', alpha=0.7)
-    ax[0].axvline(metrics['precision'], color='red', linestyle='--', linewidth=2)
-    ax[0].set_title('Precision')
-
-    ax[1].hist(pc['recall']*100, bins=30, color='green', alpha=0.7)
-    ax[1].axvline(metrics['recall'], color='red', linestyle='--', linewidth=2)
-    ax[1].set_title('Recall')
-
-    ax[2].hist(pc['f1_score']*100, bins=30, color='orange', alpha=0.7)
-    ax[2].axvline(metrics['f1_score'], color='red', linestyle='--', linewidth=2)
-    ax[2].set_title('F1 Score')
-
-    plt.tight_layout()
-    plt.savefig(f'{save_dir}/metrics_distribution.png', dpi=300)
-    plt.close()
-
-def gen_html(model, tracker, metrics, save_dir):
+def gen_reports(model, tracker, metrics, save_dir):
     params = sum(p.numel() for p in model.parameters())
+
+    # HTML
     html = f"""<!DOCTYPE html>
 <html><head><meta charset="UTF-8"><title>Training Report</title>
-<style>
-body{{font-family:Arial;margin:40px;background:#667eea;padding:20px}}
-.container{{max-width:1400px;margin:auto;background:white;border-radius:15px;padding:40px}}
-h1{{color:#2c3e50;border-bottom:3px solid #3498db;padding-bottom:15px}}
-.metric-card{{background:linear-gradient(135deg,#667eea,#764ba2);color:white;padding:25px;
-border-radius:10px;text-align:center;margin:10px}}
-.metric-card .value{{font-size:2.5em;font-weight:bold}}
-img{{max-width:100%;border-radius:8px;margin:20px 0}}
-</style></head><body><div class="container">
-<h1>🦅 Bird Classification Report</h1>
-<p>Generated: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}</p>
-<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:20px;margin:30px 0">
-<div class="metric-card"><h3>Test Accuracy</h3><div class="value">{metrics['accuracy']:.2f}%</div></div>
-<div class="metric-card"><h3>Top-5 Accuracy</h3><div class="value">{metrics['top5_accuracy']:.2f}%</div></div>
-<div class="metric-card"><h3>Parameters</h3><div class="value">{params/1e6:.1f}M</div></div>
+<style>body{{font-family:Arial;margin:40px}}
+.metric{{background:#667eea;color:white;padding:20px;border-radius:10px;margin:10px;text-align:center}}
+.metric h3{{margin:0}}
+.metric .value{{font-size:2em;font-weight:bold}}
+</style></head><body>
+<h1>🦅 Custom Bird CNN Report</h1>
+<p>Generated: {datetime.now().strftime("%Y-%m-%d %H:%M")}</p>
+<div style="display:flex;gap:20px">
+<div class="metric"><h3>Accuracy</h3><div class="value">{metrics['accuracy']:.2f}%</div></div>
+<div class="metric"><h3>Top-5</h3><div class="value">{metrics['top5_accuracy']:.2f}%</div></div>
+<div class="metric"><h3>Params</h3><div class="value">{params/1e6:.1f}M</div></div>
 </div>
-<h2>Training Curves</h2><img src="training_curves.png">
-<h2>Confusion Matrix</h2><img src="confusion_matrix_top50.png">
-<h2>Per-Class Performance</h2><img src="per_class_f1_scores.png">
-<h2>Metrics Distribution</h2><img src="metrics_distribution.png">
-</div></body></html>"""
+<h2>Training Curves</h2><img src="training_curves.png" style="max-width:100%">
+<h2>Confusion Matrix</h2><img src="confusion_matrix.png" style="max-width:100%">
+</body></html>"""
 
-    with open(f'{save_dir}/training_report.html', 'w') as f:
+    with open(f'{save_dir}/report.html', 'w') as f:
         f.write(html)
 
-def gen_txt(metrics, save_dir):
-    pc = metrics['per_class_metrics']
+    # Text
     txt = f"""{'='*80}
-BIRD CLASSIFICATION - EVALUATION REPORT
+EVALUATION REPORT
 {'='*80}
-Generated: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-
-OVERALL METRICS
-{'-'*80}
-Test Accuracy:     {metrics['accuracy']:.4f}%
-Top-5 Accuracy:    {metrics['top5_accuracy']:.4f}%
-Precision:         {metrics['precision']:.4f}%
-Recall:            {metrics['recall']:.4f}%
-F1 Score:          {metrics['f1_score']:.4f}%
-
-PER-CLASS STATISTICS
-{'-'*80}
-F1 Mean:           {np.mean(pc['f1_score'])*100:.4f}%
-F1 Std:            {np.std(pc['f1_score'])*100:.4f}%
-F1 Min:            {np.min(pc['f1_score'])*100:.4f}%
-F1 Max:            {np.max(pc['f1_score'])*100:.4f}%
-
-TOP 10 CLASSES
-{'-'*80}
+Accuracy:  {metrics['accuracy']:.2f}%
+Top-5:     {metrics['top5_accuracy']:.2f}%
+Precision: {metrics['precision']:.2f}%
+Recall:    {metrics['recall']:.2f}%
+F1:        {metrics['f1_score']:.2f}%
+{'='*80}
 """
-    for i, idx in enumerate(np.argsort(pc['f1_score'])[-10:][::-1], 1):
-        txt += f"{i:2d}. Class {idx:3d} | F1: {pc['f1_score'][idx]*100:6.2f}%\n"
-
-    txt += f"\n{'='*80}"
-
-    with open(f'{save_dir}/evaluation_report.txt', 'w') as f:
+    with open(f'{save_dir}/evaluation.txt', 'w') as f:
         f.write(txt)
 
+    print("✓ Reports saved")
+
 # =============================================================================
-# MAIN
+# MAIN - NOW WITH AUTO-DOWNLOAD!
 # =============================================================================
 
 def main():
@@ -588,7 +560,12 @@ def main():
     print("="*80)
     print(f"Device: {Config.DEVICE}\n")
 
-    # Data
+    # AUTO-DOWNLOAD DATASET
+    if not download_cub_dataset():
+        print("\n✗ Cannot proceed without dataset. Exiting...")
+        return
+
+    print("\nLoading datasets...")
     train_ds = CUBDataset(Config.DATASET_ROOT, True, get_transforms(True))
     val_ds = CUBDataset(Config.DATASET_ROOT, False, get_transforms(False))
     train_l = DataLoader(train_ds, Config.BATCH_SIZE, shuffle=True, num_workers=Config.NUM_WORKERS, pin_memory=True)
@@ -600,7 +577,7 @@ def main():
     model = CustomBirdCNN(200).to(Config.DEVICE)
     print(f"Parameters: {sum(p.numel() for p in model.parameters())/1e6:.2f}M\n")
 
-    # Training
+    # Train
     crit = LabelSmoothingCE(0.1)
     opt = optim.AdamW(model.parameters(), lr=Config.LEARNING_RATE, weight_decay=Config.WEIGHT_DECAY)
     sched = optim.lr_scheduler.CosineAnnealingWarmRestarts(opt, T_0=Config.T_0, T_mult=Config.T_MULT, eta_min=Config.ETA_MIN)
@@ -615,20 +592,16 @@ def main():
 
     # Reports
     print("\nGenerating reports...")
-    plot_curves(tracker, Config.RESULTS_DIR)
-    plot_cm(metrics['confusion_matrix'], Config.RESULTS_DIR)
-    plot_per_class(metrics, Config.RESULTS_DIR)
-    plot_dist(metrics, Config.RESULTS_DIR)
-    gen_html(model, tracker, metrics, Config.RESULTS_DIR)
-    gen_txt(metrics, Config.RESULTS_DIR)
+    plot_all(tracker, metrics, Config.RESULTS_DIR)
+    gen_reports(model, tracker, metrics, Config.RESULTS_DIR)
 
     print("\n" + "="*80)
     print("TRAINING COMPLETE!")
     print("="*80)
-    print(f"Best Val Acc: {best_acc:.2f}%")
+    print(f"Best Val: {best_acc:.2f}%")
     print(f"Test Acc: {metrics['accuracy']:.2f}%")
     print(f"Test Top-5: {metrics['top5_accuracy']:.2f}%")
-    print(f"\nReports in: {Config.RESULTS_DIR}")
+    print(f"\nResults in: {Config.RESULTS_DIR}")
     print("="*80)
 
 if __name__ == '__main__':
